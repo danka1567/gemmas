@@ -1,0 +1,245 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Stream Fetcher</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body { background: #111; color: #e0e0e0; font-family: "Courier New", monospace; padding: 24px; }
+  h1 { font-size: 1.1rem; color: #4fc3f7; margin-bottom: 18px; letter-spacing: 2px; }
+
+  .row { display: flex; gap: 10px; margin-bottom: 12px; align-items: center; flex-wrap: wrap; }
+  label { font-size: 0.78rem; color: #888; width: 90px; flex-shrink: 0; }
+  input[type="text"] {
+    flex: 1; background: #1a1a1a; border: 1px solid #333; color: #ddd;
+    padding: 7px 10px; border-radius: 5px; font-family: inherit; font-size: 0.82rem;
+    outline: none; min-width: 0;
+  }
+  input[type="text"]:focus { border-color: #4fc3f7; }
+
+  #run-btn {
+    padding: 9px 28px; background: #4fc3f7; border: none; border-radius: 5px;
+    color: #111; font-weight: bold; font-size: 0.9rem; cursor: pointer;
+    font-family: inherit; margin-top: 4px;
+  }
+  #run-btn:hover { background: #81d4fa; }
+  #run-btn:disabled { background: #333; color: #666; cursor: not-allowed; }
+
+  #log {
+    margin-top: 20px; background: #0a0a0a; border: 1px solid #222;
+    border-radius: 6px; padding: 14px; font-size: 0.78rem; line-height: 1.7;
+    min-height: 120px; white-space: pre-wrap; word-break: break-all;
+    max-height: 420px; overflow-y: auto;
+  }
+  .ok   { color: #81c784; }
+  .fail { color: #e57373; }
+  .info { color: #4fc3f7; }
+  .warn { color: #ffb74d; }
+  .url  { color: #ce93d8; word-break: break-all; }
+
+  #results { margin-top: 16px; }
+  .track-card {
+    background: #181818; border: 1px solid #2a2a2a; border-radius: 6px;
+    padding: 12px 14px; margin-bottom: 10px;
+  }
+  .track-lang { font-size: 0.85rem; color: #4fc3f7; margin-bottom: 6px; font-weight: bold; }
+  .track-url  { font-size: 0.75rem; color: #ce93d8; word-break: break-all; }
+  .copy-btn {
+    margin-top: 7px; padding: 4px 12px; background: #222; border: 1px solid #444;
+    color: #aaa; border-radius: 4px; cursor: pointer; font-size: 0.74rem;
+    font-family: inherit;
+  }
+  .copy-btn:hover { background: #2a2a2a; color: #fff; }
+</style>
+</head>
+<body>
+
+<h1>▶ STREAM FETCHER</h1>
+
+<div class="row">
+  <label>IMDB ID</label>
+  <input type="text" id="imdb-id" value="tt0800369" placeholder="tt0800369">
+</div>
+<div class="row">
+  <label>Base URL</label>
+  <input type="text" id="base-url" value="https://gemma416okl.com" placeholder="https://...">
+</div>
+<div class="row">
+  <label>CORS Proxy</label>
+  <input type="text" id="cors-proxy" value="https://corsproxy.io/?" placeholder="https://corsproxy.io/?">
+</div>
+
+<div class="row">
+  <button id="run-btn" onclick="runFetch()">Fetch Streams</button>
+</div>
+
+<div id="log">Ready. Press "Fetch Streams" to start.</div>
+<div id="results"></div>
+
+<script>
+"use strict";
+
+// ── Logging ───────────────────────────────────────────────────────────────────
+const logEl = document.getElementById("log");
+function log(msg, cls = "") {
+  const line = document.createElement("span");
+  if (cls) line.className = cls;
+  line.textContent = msg + "\n";
+  logEl.appendChild(line);
+  logEl.scrollTop = logEl.scrollHeight;
+}
+function clearLog() { logEl.innerHTML = ""; }
+
+// ── Helpers ───────────────────────────────────────────────────────────────────
+function tryDecode(text) {
+  // Mirror Python: try base64-decode; if first char is [{#h → use decoded
+  try {
+    const decoded = atob(text.trim());
+    if (["{", "[", "#", "h"].includes(decoded[0])) return decoded;
+  } catch (_) {}
+  return text;
+}
+
+function flatten(obj) {
+  if (Array.isArray(obj))             return obj.flatMap(flatten);
+  if (obj && typeof obj === "object") return [obj];
+  return [];
+}
+
+// ── Fetch via CORS proxy (replaces proxy tunnel in browser context) ────────────
+// Browsers can't open raw TCP sockets, so we route through a CORS proxy.
+// The CORS proxy forwards the request to the target and returns the response.
+async function proxyFetch(corsProxy, targetUrl, options = {}) {
+  const url  = corsProxy + encodeURIComponent(targetUrl);
+  const resp = await fetch(url, {
+    method:  options.method  || "GET",
+    headers: options.headers || {},
+    body:    options.body    !== undefined ? options.body : undefined,
+  });
+  return resp;
+}
+
+// ── Main fetch logic ──────────────────────────────────────────────────────────
+async function runFetch() {
+  clearLog();
+  document.getElementById("results").innerHTML = "";
+  document.getElementById("run-btn").disabled = true;
+
+  const BASE      = document.getElementById("base-url").value.trim().replace(/\/$/, "");
+  const imdbId    = document.getElementById("imdb-id").value.trim();
+  const corsProxy = document.getElementById("cors-proxy").value.trim();
+  const referer   = `${BASE}/play/${imdbId}`;
+
+  try {
+    // ── Step 1: fetch the embed page ─────────────────────────────────────
+    log(`[*] Fetching page for ${imdbId}...`, "info");
+    const pageResp = await proxyFetch(corsProxy, referer, {
+      headers: {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+        "Referer": referer,
+      }
+    });
+
+    if (!pageResp.ok) {
+      log(`[-] Page fetch failed: HTTP ${pageResp.status}`, "fail");
+      return;
+    }
+
+    const html = await pageResp.text();
+    log(`[+] Page fetched (${html.length} bytes)`, "ok");
+
+    // ── Step 2: extract p3 config ─────────────────────────────────────────
+    const cfgMatch = html.match(/let\s+p3\s*=\s*(\{.+?\});/s);
+    if (!cfgMatch) {
+      log("[-] p3 config block not found in page.", "fail");
+      log("    (page may require JS rendering — try a different IMDB ID)", "warn");
+      return;
+    }
+
+    const cfg      = JSON.parse(cfgMatch[1]);
+    const token    = cfg.key;
+    const filePath = cfg.file;
+    log(`[+] Token: ${token.slice(0, 30)}...`, "ok");
+    log(`[+] File:  ${filePath.slice(0, 70)}...`, "ok");
+
+    // ── POST helper ────────────────────────────────────────────────────────
+    async function post(url) {
+      const r = await proxyFetch(corsProxy, url, {
+        method: "POST",
+        body:   "",
+        headers: {
+          "X-CSRF-Token":  token,
+          "Referer":       referer,
+          "Origin":        BASE,
+          "Content-Type":  "application/x-www-form-urlencoded",
+          "Content-Length": "0",
+        },
+      });
+      const text = await r.text();
+      return tryDecode(text);
+    }
+
+    // ── Step 3: fetch track list ───────────────────────────────────────────
+    log(`[*] Fetching track list...`, "info");
+    const rawTracksStr = await post(filePath);
+    const rawTracks    = JSON.parse(rawTracksStr);
+    const tracks       = flatten(rawTracks).filter(t => t.file);
+    log(`[+] ${tracks.length} track(s) found`, "ok");
+
+    // ── Step 4: fetch each playlist ────────────────────────────────────────
+    const results = [];
+    for (const t of tracks) {
+      const fp   = String(t.file  || "");
+      const lang = String(t.title || "?");
+      const pl   = fp.startsWith("~") ? fp.slice(1) + ".txt" : fp;
+      const plUrl = `${BASE}/playlist/${encodeURIComponent(pl)}`;
+
+      log(`[*] Fetching playlist: ${lang}`, "info");
+      const raw = (await post(plUrl)).trim();
+      const m3u8 = raw.split("\n").find(l => l.startsWith("http")) || raw;
+      log(`[+] ${lang}: ${m3u8.slice(0, 80)}`, "ok");
+      results.push({ lang, m3u8, full: raw });
+    }
+
+    // ── Render result cards ────────────────────────────────────────────────
+    const out = document.getElementById("results");
+    results.forEach(({ lang, m3u8, full }) => {
+      const card = document.createElement("div");
+      card.className = "track-card";
+      card.innerHTML = `
+        <div class="track-lang">[${lang}]</div>
+        <div class="track-url">${escHtml(m3u8)}</div>
+        <button class="copy-btn" onclick="copyText(this, \`${escJs(m3u8)}\`)">Copy URL</button>
+        <button class="copy-btn" onclick="copyText(this, \`${escJs(full)}\`)">Copy Full</button>
+      `;
+      out.appendChild(card);
+    });
+
+    if (results.length === 0) log("[!] No tracks extracted.", "warn");
+
+  } catch (err) {
+    log(`[-] Error: ${err.message}`, "fail");
+    console.error(err);
+  } finally {
+    document.getElementById("run-btn").disabled = false;
+  }
+}
+
+function copyText(btn, text) {
+  navigator.clipboard.writeText(text).then(() => {
+    const orig = btn.textContent;
+    btn.textContent = "Copied!";
+    setTimeout(() => btn.textContent = orig, 1500);
+  });
+}
+
+function escHtml(s) {
+  return s.replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;");
+}
+function escJs(s) {
+  return s.replace(/\\/g,"\\\\").replace(/`/g,"\\`").replace(/\$/g,"\\$");
+}
+</script>
+</body>
+</html>
